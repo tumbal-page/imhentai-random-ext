@@ -1,0 +1,13 @@
+plugins {
+    alias(kei.plugins.multisrc)
+}
+
+keiyoushi {
+    baseVersionCode = 6
+
+    deeplink {
+        path("/read/..*")
+        path("/manga/..*")
+        path("/raw-manga/..*")
+    }
+}
