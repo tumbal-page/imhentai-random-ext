@@ -6,6 +6,7 @@ import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.multisrc.galleryadults.GalleryAdults
 import eu.kanade.tachiyomi.multisrc.galleryadults.RandomEntryFilter
 import eu.kanade.tachiyomi.multisrc.galleryadults.imgAttr
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
@@ -21,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonElement
 import okhttp3.CacheControl
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -30,17 +32,34 @@ import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.io.IOException
 
+class RandomModeFilter : Filter.Select<String>(
+    "Random",
+    arrayOf("Off", "Random manga", "Random slot"),
+)
+
 @Source
 abstract class IMHentaiRandom : GalleryAdults() {
 
     private data class RolledEntry(
         val id: String,
         val title: String,
+        val altTitle: String,
         val coverUrl: String?,
+        val author: String,
+        val mangaLangTag: String,
         val meta: String,
         val groups: List<String>,
-        val tags: List<String>,
+        val extraPairs: List<Pair<String, String>>,
+        val originalDescription: String,
         val rolledAt: Long,
+    )
+
+    private data class LocalizedText(
+        val confirmLine1: String,
+        val confirmLine2: String,
+        val guardHint: String,
+        val normalHint: String,
+        val warning: String,
     )
 
     private val rollMutex = Mutex()
@@ -118,6 +137,17 @@ abstract class IMHentaiRandom : GalleryAdults() {
             preferences.edit().putLong(KEY_LAST_REFRESH_ATTEMPT, value).apply()
         }
 
+    override fun getFilterList(data: JsonElement?): FilterList {
+        val filters = super.getFilterList(data).list.toMutableList()
+        val randomIndex = filters.indexOfFirst { it is RandomEntryFilter }
+        if (randomIndex != -1) {
+            filters[randomIndex] = RandomModeFilter()
+        } else {
+            filters.add(RandomModeFilter())
+        }
+        return FilterList(filters)
+    }
+
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host) return null
         if (url.pathSegments.firstOrNull()?.equals("random", ignoreCase = true) == true) {
@@ -133,20 +163,8 @@ abstract class IMHentaiRandom : GalleryAdults() {
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val cleanQuery = query.trim().trim('"')
-
-        if (cleanQuery.equals(TAG_ROLL_RANDOM, ignoreCase = true)) {
-            val rolled = fetchRandomEntries(1, getCurrentBatch().map { it.id }.toSet()).firstOrNull()
-            return MangasPage(listOfNotNull(rolled?.let(::entryToDirectManga)), false)
-        }
-
-        if (cleanQuery.equals(TAG_PREV_RANDOM, ignoreCase = true)) {
-            val prev = loadEntry(KEY_PREFIX_PREV)
-            return MangasPage(listOfNotNull(prev?.let(::entryToDirectManga)), false)
-        }
-
-        if (filters.firstInstanceOrNull<RandomEntryFilter>()?.state == true) {
-            return rollMutex.withLock {
+        when (filters.firstInstanceOrNull<RandomModeFilter>()?.state) {
+            RANDOM_MODE_SLOT -> return rollMutex.withLock {
                 val previousIds = getCurrentBatch().map { it.id }.toSet()
                 val rolled = fetchRandomEntries(randomBatchSize, previousIds)
                 if (rolled.isNotEmpty()) {
@@ -156,6 +174,10 @@ abstract class IMHentaiRandom : GalleryAdults() {
                 }
                 val current = getCurrentBatch()
                 MangasPage(listOf(createRandomSlotManga(current, confirmPending = false)), false)
+            }
+
+            RANDOM_MODE_MANGA -> return client.get(randomEntryUrl, Fetch.DOCUMENT, CacheControl.FORCE_NETWORK).use { response ->
+                randomEntryParse(response)
             }
         }
 
@@ -227,79 +249,125 @@ abstract class IMHentaiRandom : GalleryAdults() {
         }
     }
 
-    private fun entryToDirectManga(entry: RolledEntry): SManga = SManga(
-        url = "/$idPrefixUri/${entry.id}/",
-        title = entry.title,
-        status = SManga.Status.COMPLETED,
-        thumbnailUrl = entry.coverUrl,
-        genres = entry.tags,
-        updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE,
-    )
+    private fun localizedText(): LocalizedText = when (lang) {
+        "ja" -> LocalizedText(
+            confirmLine1 = "[1/2] 10秒以内にもう一度更新すると変更されます。",
+            confirmLine2 = "そのままにすると現在のギャラリーを保持します。",
+            guardHint = "10秒以内に2回更新すると新しいギャラリーが出ます。",
+            normalHint = "更新すると新しいギャラリーが出ます。",
+            warning = "注意: お気に入り登録はOK。ダウンロードは更新時に消えるため非推奨です。",
+        )
+
+        "es" -> LocalizedText(
+            confirmLine1 = "[1/2] Recarga otra vez en 10s para cambiar.",
+            confirmLine2 = "Espera 10s para mantener esta galería.",
+            guardHint = "Recarga 2 veces (en 10s) para otra galería.",
+            normalHint = "Recarga para otra galería.",
+            warning = "Aviso: Guardar en favoritos es seguro. No descargues: se pierde al recargar.",
+        )
+
+        "fr" -> LocalizedText(
+            confirmLine1 = "[1/2] Actualisez encore dans 10s pour changer.",
+            confirmLine2 = "Attendez 10s pour garder cette galerie.",
+            guardHint = "Actualisez 2x (en 10s) pour une autre galerie.",
+            normalHint = "Actualisez pour une autre galerie.",
+            warning = "Note : Favoris OK. Ne téléchargez pas : les chapitres disparaissent au rechargement.",
+        )
+
+        "ko" -> LocalizedText(
+            confirmLine1 = "[1/2] 10초 안에 다시 새로고침하면 변경됩니다.",
+            confirmLine2 = "그대로 두면 현재 갤러리가 유지됩니다.",
+            guardHint = "10초 안에 2번 새로고침하면 새 갤러리가 나옵니다.",
+            normalHint = "새로고침하면 새 갤러리가 나옵니다.",
+            warning = "주의: 즐겨찾기는 안전합니다. 다운로드한 항목은 새로고침 시 사라집니다.",
+        )
+
+        "de" -> LocalizedText(
+            confirmLine1 = "[1/2] In 10s erneut aktualisieren zum Wechseln.",
+            confirmLine2 = "Warte 10s, um diese Galerie zu behalten.",
+            guardHint = "2x aktualisieren (in 10s) für eine neue Galerie.",
+            normalHint = "Aktualisieren für eine neue Galerie.",
+            warning = "Hinweis: Favoriten sind sicher. Nicht herunterladen – Downloads verschwinden beim Neuladen.",
+        )
+
+        "ru" -> LocalizedText(
+            confirmLine1 = "[1/2] Обновите ещё раз за 10 сек для смены.",
+            confirmLine2 = "Подождите 10 сек, чтобы оставить эту.",
+            guardHint = "Обновите 2 раза (за 10 сек) для новой галереи.",
+            normalHint = "Обновите для новой галереи.",
+            warning = "Важно: в избранное добавлять можно. Не скачивайте — после обновления главы пропадут.",
+        )
+
+        else -> LocalizedText(
+            confirmLine1 = "[1/2] Refresh again within 10s to change.",
+            confirmLine2 = "Wait 10s to keep this gallery.",
+            guardHint = "Refresh 2x (within 10s) for a new gallery.",
+            normalHint = "Refresh for a new gallery.",
+            warning = "Note: Bookmarking is safe. Do not download—saved chapters vanish on reload.",
+        )
+    }
 
     private fun createRandomSlotManga(rolled: List<RolledEntry>, confirmPending: Boolean): SManga {
         val latest = rolled.firstOrNull()
-        val previous = loadEntry(KEY_PREFIX_PREV)
         return SManga(
             url = RANDOM_SLOT_URL,
             title = if (latest != null) "[Random] ${latest.title}" else "Random Slot",
-            status = if (confirmPending) SManga.Status.ON_HIATUS else SManga.Status.ONGOING,
+            altTitles = latest?.altTitle?.takeIf { it.isNotBlank() }?.let(::listOf).orEmpty(),
             thumbnailUrl = latest?.coverUrl,
-            description = buildSlotDescription(rolled, previous, confirmPending),
-            genres = buildList {
-                add(TAG_ROLL_RANDOM)
-                if (previous != null) add(TAG_PREV_RANDOM)
-                latest?.tags?.take(12)?.forEach { tag ->
-                    if (!tag.equals(TAG_ROLL_RANDOM, ignoreCase = true) && !tag.equals(TAG_PREV_RANDOM, ignoreCase = true)) {
-                        add(tag)
-                    }
-                }
-            },
+            author = latest?.author?.ifBlank { null },
+            status = if (confirmPending) SManga.Status.ON_HIATUS else SManga.Status.ONGOING,
+            language = latest?.mangaLangTag?.ifBlank { null },
+            description = buildSlotDescription(rolled, confirmPending),
+            genres = emptyList(),
+            extraInfo = latest?.extraPairs?.map { SManga.ExtraInfo(it.first, it.second) }.orEmpty(),
             externalLinks = buildList {
                 add(SManga.ExternalLink("Open Random on Web", randomEntryUrl))
                 if (latest != null) {
                     add(SManga.ExternalLink("Current Gallery", "$baseUrl/$idPrefixUri/${latest.id}/"))
-                }
-                if (previous != null) {
-                    add(SManga.ExternalLink("Previous Gallery", "$baseUrl/$idPrefixUri/${previous.id}/"))
                 }
             },
             updateStrategy = UpdateStrategy.ALWAYS_UPDATE,
         )
     }
 
-    private fun buildSlotDescription(
-        rolled: List<RolledEntry>,
-        previous: RolledEntry?,
-        confirmPending: Boolean,
-    ): String = buildString {
-        if (confirmPending) {
-            appendLine("[KONFIRMASI 1/2] Tarik refresh lagi dalam ${CONFIRM_WINDOW_MS / 1000} detik untuk ganti random baru!")
-            appendLine("Jika tidak ditarik lagi, refresh otomatis batal & galeri ini tetap aman.")
-            appendLine()
-        }
+    private fun buildSlotDescription(rolled: List<RolledEntry>, confirmPending: Boolean): String {
+        val text = localizedText()
+        return buildString {
+            if (confirmPending) {
+                appendLine(text.confirmLine1)
+                appendLine(text.confirmLine2)
+                appendLine()
+            }
 
-        if (doubleReloadGuard) {
-            appendLine("Mode pengaman aktif: tarik refresh 2x (dalam ${CONFIRM_WINDOW_MS / 1000} detik) untuk ganti (${randomBatchSize}x per refresh).")
-        } else {
-            appendLine("Tarik layar ke bawah (refresh) untuk mengacak bacaan baru (${randomBatchSize}x per refresh).")
-        }
+            appendLine(if (doubleReloadGuard) text.guardHint else text.normalHint)
+            append(text.warning)
 
-        appendLine("Tag cepat: tap '$TAG_ROLL_RANDOM' buat buka 1 random baru di Search" + if (previous != null) ", atau '$TAG_PREV_RANDOM' buat sebelumnya." else ".")
-        appendLine("Direct random web: $randomEntryUrl")
-
-        val latest = rolled.firstOrNull()
-        if (latest != null) {
-            appendLine()
-            appendLine("Saat ini: ${latest.title} (${latest.meta})")
-            appendLine("$baseUrl/$idPrefixUri/${latest.id}/")
-        }
-
-        if (previous != null) {
-            appendLine()
-            appendLine("Sebelumnya: ${previous.title}")
-            append("$baseUrl/$idPrefixUri/${previous.id}/")
-        }
-    }.trim()
+            val latest = rolled.firstOrNull()
+            if (latest != null) {
+                appendLine()
+                appendLine()
+                appendLine("---")
+                appendLine(latest.title)
+                if (latest.altTitle.isNotBlank()) {
+                    appendLine(latest.altTitle)
+                }
+                if (latest.author.isNotBlank()) {
+                    appendLine("Artist: ${latest.author}")
+                }
+                latest.extraPairs.forEach { (label, value) ->
+                    appendLine("$label: $value")
+                }
+                if (latest.originalDescription.isNotBlank()) {
+                    appendLine()
+                    appendLine(latest.originalDescription)
+                }
+                if (rolled.size > 1) {
+                    appendLine("(+${rolled.size - 1})")
+                }
+                append("$baseUrl/$idPrefixUri/${latest.id}/")
+            }
+        }.trim()
+    }
 
     private fun toChapters(entries: List<RolledEntry>): List<SChapter> = entries.mapIndexed { index, entry ->
         SChapter(
@@ -317,10 +385,6 @@ abstract class IMHentaiRandom : GalleryAdults() {
     }
 
     private fun commitNewBatch(newBatch: List<RolledEntry>) {
-        val oldFirst = getCurrentBatch().firstOrNull()
-        if (oldFirst != null && oldFirst.id != newBatch.firstOrNull()?.id) {
-            saveEntry(KEY_PREFIX_PREV, oldFirst)
-        }
         cachedBatch = newBatch
         newBatch.firstOrNull()?.let { saveEntry(KEY_PREFIX_CUR, it) }
     }
@@ -329,10 +393,14 @@ abstract class IMHentaiRandom : GalleryAdults() {
         preferences.edit()
             .putString("${prefix}_id", entry.id)
             .putString("${prefix}_title", entry.title)
+            .putString("${prefix}_alt", entry.altTitle)
             .putString("${prefix}_cover", entry.coverUrl.orEmpty())
+            .putString("${prefix}_author", entry.author)
+            .putString("${prefix}_lang", entry.mangaLangTag)
             .putString("${prefix}_meta", entry.meta)
             .putString("${prefix}_groups", entry.groups.joinToString(LIST_SEP))
-            .putString("${prefix}_tags", entry.tags.joinToString(LIST_SEP))
+            .putString("${prefix}_extras", entry.extraPairs.joinToString(LIST_SEP) { "${it.first}$PAIR_SEP${it.second}" })
+            .putString("${prefix}_desc", entry.originalDescription)
             .putLong("${prefix}_time", entry.rolledAt)
             .apply()
     }
@@ -340,18 +408,40 @@ abstract class IMHentaiRandom : GalleryAdults() {
     private fun loadEntry(prefix: String): RolledEntry? {
         val id = preferences.getString("${prefix}_id", null)?.takeIf { it.isNotBlank() } ?: return null
         val title = preferences.getString("${prefix}_title", null).orEmpty().ifBlank { "Gallery #$id" }
+        val altTitle = preferences.getString("${prefix}_alt", null).orEmpty()
         val coverUrl = preferences.getString("${prefix}_cover", null)?.takeIf { it.isNotBlank() }
+        val author = preferences.getString("${prefix}_author", null).orEmpty()
+        val mangaLangTag = preferences.getString("${prefix}_lang", null).orEmpty()
         val meta = preferences.getString("${prefix}_meta", null).orEmpty().ifBlank { "#$id" }
         val groups = preferences.getString("${prefix}_groups", null)
             ?.split(LIST_SEP)
             ?.filter { it.isNotBlank() }
             .orEmpty()
-        val tags = preferences.getString("${prefix}_tags", null)
+        val extraPairs = preferences.getString("${prefix}_extras", null)
             ?.split(LIST_SEP)
-            ?.filter { it.isNotBlank() }
+            ?.mapNotNull { item ->
+                val idx = item.indexOf(PAIR_SEP)
+                if (idx <= 0) return@mapNotNull null
+                val label = item.substring(0, idx)
+                val value = item.substring(idx + 1)
+                if (label.isBlank() || value.isBlank()) null else label to value
+            }
             .orEmpty()
+        val originalDescription = preferences.getString("${prefix}_desc", null).orEmpty()
         val rolledAt = preferences.getLong("${prefix}_time", System.currentTimeMillis())
-        return RolledEntry(id, title, coverUrl, meta, groups, tags, rolledAt)
+        return RolledEntry(
+            id = id,
+            title = title,
+            altTitle = altTitle,
+            coverUrl = coverUrl,
+            author = author,
+            mangaLangTag = mangaLangTag,
+            meta = meta,
+            groups = groups,
+            extraPairs = extraPairs,
+            originalDescription = originalDescription,
+            rolledAt = rolledAt,
+        )
     }
 
     private suspend fun fetchRandomEntries(batchSize: Int, excludeIds: Set<String>): List<RolledEntry> {
@@ -376,13 +466,24 @@ abstract class IMHentaiRandom : GalleryAdults() {
                     }
 
                     val doc = response.asJsoup()
+                    val details = runCatching { parseMangaDetails(doc) }.getOrNull()
                     val detailEl = doc.selectFirst(mangaDetailInfoSelector)
-                    val rawTitle = doc.mangaTitle("h1")?.trim().takeUnless { it.isNullOrBlank() } ?: "Gallery #$id"
+                    val rawTitle = details?.title?.trim().takeUnless { it.isNullOrBlank() }
+                        ?: doc.mangaTitle("h1")?.trim().takeUnless { it.isNullOrBlank() }
+                        ?: "Gallery #$id"
+                    val altTitle = details?.altTitles?.firstOrNull()?.trim().orEmpty()
+                    val coverUrl = details?.thumbnailUrl ?: detailEl?.getCover() ?: doc.getCover()
+                    val author = details?.author?.trim().orEmpty()
+                    val mangaLangTag = details?.language?.trim().orEmpty()
                     val groups = detailEl?.getInfoList("Groups").orEmpty()
-                    val tags = detailEl?.getInfoList("Tags").orEmpty()
                     val langName = detailEl?.getInfoList("Languages")?.firstOrNull()
                     val pagesText = detailEl?.getInfoPages(doc)?.takeIf { it.isNotBlank() }?.let { "${it}p" }
-                    val coverUrl = detailEl?.getCover() ?: doc.getCover()
+                    val extraPairs = details?.extraInfo.orEmpty()
+                        .mapNotNull { info ->
+                            val value = info.value?.trim().orEmpty()
+                            if (info.label.isBlank() || value.isBlank()) null else info.label.trim() to value
+                        }
+                    val originalDescription = details?.description?.trim().orEmpty()
 
                     val metaParts = buildList {
                         add("#$id")
@@ -393,10 +494,14 @@ abstract class IMHentaiRandom : GalleryAdults() {
                     RolledEntry(
                         id = id,
                         title = rawTitle,
+                        altTitle = altTitle,
                         coverUrl = coverUrl,
+                        author = author,
+                        mangaLangTag = mangaLangTag,
                         meta = metaParts.joinToString(" • "),
                         groups = groups,
-                        tags = tags,
+                        extraPairs = extraPairs,
+                        originalDescription = originalDescription,
                         rolledAt = now,
                     )
                 }
@@ -429,14 +534,16 @@ abstract class IMHentaiRandom : GalleryAdults() {
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_DOUBLE_RELOAD_GUARD
             title = "Confirm reload 2x"
-            summaryOff = "Langsung ganti pada refresh pertama"
-            summaryOn = "Perlu tarik refresh 2x dalam 10 detik untuk ganti"
+            summaryOff = "Change immediately on first refresh"
+            summaryOn = "Refresh 2x within 10s to change"
             setDefaultValue(true)
         }.also(screen::addPreference)
     }
 
     companion object {
         private const val RANDOM_SLOT_URL = "/random-slot/"
+        private const val RANDOM_MODE_MANGA = 1
+        private const val RANDOM_MODE_SLOT = 2
         private const val PREF_RANDOM_BATCH_SIZE = "pref_random_batch_size"
         private const val PREF_DOUBLE_RELOAD_GUARD = "pref_double_reload_guard"
         private const val DEFAULT_RANDOM_BATCH_SIZE = "1"
@@ -444,9 +551,7 @@ abstract class IMHentaiRandom : GalleryAdults() {
         private const val CONFIRM_WINDOW_MS = 10_000L
         private const val KEY_LAST_REFRESH_ATTEMPT = "key_last_refresh_attempt"
         private const val KEY_PREFIX_CUR = "cur_entry"
-        private const val KEY_PREFIX_PREV = "prev_entry"
         private const val LIST_SEP = "\u001F"
-        private const val TAG_ROLL_RANDOM = "roll-random"
-        private const val TAG_PREV_RANDOM = "prev-random"
+        private const val PAIR_SEP = "\u001E"
     }
 }

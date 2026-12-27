@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "IMHentai Random"
-    versionCode = 2
+    versionCode = 3
     contentWarning = ContentWarning.NSFW
     theme = "galleryadults"
 
