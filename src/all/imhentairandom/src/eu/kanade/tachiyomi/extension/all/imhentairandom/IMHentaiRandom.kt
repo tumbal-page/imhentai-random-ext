@@ -34,11 +34,19 @@ import java.io.IOException
 
 class RandomModeFilter : Filter.Select<String>(
     "Random",
-    arrayOf("Off", "Random manga", "Random slot"),
+    arrayOf("Off", "Random manga", "Random slot", "Random slot (fast)"),
 )
 
 @Source
 abstract class IMHentaiRandom : GalleryAdults() {
+
+    private data class SlotConfig(
+        val isFast: Boolean,
+        val defaultUrl: String,
+        val titlePrefix: String,
+        val emptyTitle: String,
+        val prefPrefix: String,
+    )
 
     private data class RolledEntry(
         val id: String,
@@ -49,6 +57,7 @@ abstract class IMHentaiRandom : GalleryAdults() {
         val mangaLangTag: String,
         val meta: String,
         val groups: List<String>,
+        val tags: List<String>,
         val extraPairs: List<Pair<String, String>>,
         val originalDescription: String,
         val rolledAt: Long,
@@ -63,8 +72,8 @@ abstract class IMHentaiRandom : GalleryAdults() {
     )
 
     private val rollMutex = Mutex()
-    private var cachedBatch: List<RolledEntry> = emptyList()
-    private var justRolledFromSearch: Boolean = false
+    private val cachedBatches = mutableMapOf<String, List<RolledEntry>>()
+    private val justRolledFromSearch = mutableMapOf<String, Boolean>()
 
     override val mangaLang = when (lang) {
         "en" -> LANGUAGE_ENGLISH
@@ -137,6 +146,12 @@ abstract class IMHentaiRandom : GalleryAdults() {
             preferences.edit().putLong(KEY_LAST_REFRESH_ATTEMPT, value).apply()
         }
 
+    private fun resolveSlotConfig(url: String): SlotConfig? = when (url) {
+        RANDOM_SLOT_SAFE_URL, RANDOM_SLOT_LEGACY_URL -> SAFE_SLOT
+        RANDOM_SLOT_FAST_URL -> FAST_SLOT
+        else -> null
+    }
+
     override fun getFilterList(data: JsonElement?): FilterList {
         val filters = super.getFilterList(data).list.toMutableList()
         val randomIndex = filters.indexOfFirst { it is RandomEntryFilter }
@@ -164,18 +179,8 @@ abstract class IMHentaiRandom : GalleryAdults() {
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         when (filters.firstInstanceOrNull<RandomModeFilter>()?.state) {
-            RANDOM_MODE_SLOT -> return rollMutex.withLock {
-                val previousIds = getCurrentBatch().map { it.id }.toSet()
-                val rolled = fetchRandomEntries(randomBatchSize, previousIds)
-                if (rolled.isNotEmpty()) {
-                    commitNewBatch(rolled)
-                    justRolledFromSearch = true
-                    lastRefreshAttemptAt = 0L
-                }
-                val current = getCurrentBatch()
-                MangasPage(listOf(createRandomSlotManga(current, confirmPending = false)), false)
-            }
-
+            RANDOM_MODE_SLOT_SAFE -> return rollFromSearch(SAFE_SLOT)
+            RANDOM_MODE_SLOT_FAST -> return rollFromSearch(FAST_SLOT)
             RANDOM_MODE_MANGA -> return client.get(randomEntryUrl, Fetch.DOCUMENT, CacheControl.FORCE_NETWORK).use { response ->
                 randomEntryParse(response)
             }
@@ -184,8 +189,22 @@ abstract class IMHentaiRandom : GalleryAdults() {
         return super.getSearchMangaList(page, query, filters)
     }
 
+    private suspend fun rollFromSearch(config: SlotConfig): MangasPage = rollMutex.withLock {
+        val previousIds = getCurrentBatch(config).map { it.id }.toSet()
+        val rolled = fetchRandomEntries(randomBatchSize, previousIds)
+        if (rolled.isNotEmpty()) {
+            commitNewBatch(config, rolled)
+            justRolledFromSearch[config.prefPrefix] = true
+            if (!config.isFast) {
+                lastRefreshAttemptAt = 0L
+            }
+        }
+        val current = getCurrentBatch(config)
+        MangasPage(listOf(createRandomSlotManga(config, config.defaultUrl, current, confirmPending = false)), false)
+    }
+
     override suspend fun getRelatedMangaList(manga: SManga): List<SManga> {
-        if (manga.url == RANDOM_SLOT_URL) return emptyList()
+        if (resolveSlotConfig(manga.url) != null) return emptyList()
         return super.getRelatedMangaList(manga)
     }
 
@@ -195,18 +214,19 @@ abstract class IMHentaiRandom : GalleryAdults() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        if (manga.url != RANDOM_SLOT_URL) {
-            return super.getMangaUpdate(manga, chapters, fetchDetails, fetchChapters)
-        }
+        val config = resolveSlotConfig(manga.url)
+            ?: return super.getMangaUpdate(manga, chapters, fetchDetails, fetchChapters)
 
         return rollMutex.withLock {
-            val current = getCurrentBatch()
+            val current = getCurrentBatch(config)
 
-            if (justRolledFromSearch && current.isNotEmpty()) {
-                justRolledFromSearch = false
-                lastRefreshAttemptAt = 0L
+            if (justRolledFromSearch[config.prefPrefix] == true && current.isNotEmpty()) {
+                justRolledFromSearch[config.prefPrefix] = false
+                if (!config.isFast) {
+                    lastRefreshAttemptAt = 0L
+                }
                 return@withLock SMangaUpdate(
-                    manga = createRandomSlotManga(current, confirmPending = false),
+                    manga = createRandomSlotManga(config, manga.url, current, confirmPending = false),
                     chapters = toChapters(current),
                 )
             }
@@ -214,23 +234,25 @@ abstract class IMHentaiRandom : GalleryAdults() {
             if (current.isEmpty()) {
                 val rolled = fetchRandomEntries(randomBatchSize, emptySet())
                 if (rolled.isNotEmpty()) {
-                    commitNewBatch(rolled)
+                    commitNewBatch(config, rolled)
                 }
-                lastRefreshAttemptAt = 0L
-                val updated = getCurrentBatch()
+                if (!config.isFast) {
+                    lastRefreshAttemptAt = 0L
+                }
+                val updated = getCurrentBatch(config)
                 return@withLock SMangaUpdate(
-                    manga = createRandomSlotManga(updated, confirmPending = false),
+                    manga = createRandomSlotManga(config, manga.url, updated, confirmPending = false),
                     chapters = toChapters(updated),
                 )
             }
 
-            if (doubleReloadGuard) {
+            if (!config.isFast && doubleReloadGuard) {
                 val now = System.currentTimeMillis()
                 val elapsed = now - lastRefreshAttemptAt
                 if (elapsed > CONFIRM_WINDOW_MS) {
                     lastRefreshAttemptAt = now
                     return@withLock SMangaUpdate(
-                        manga = createRandomSlotManga(current, confirmPending = true),
+                        manga = createRandomSlotManga(config, manga.url, current, confirmPending = true),
                         chapters = toChapters(current),
                     )
                 }
@@ -239,11 +261,11 @@ abstract class IMHentaiRandom : GalleryAdults() {
 
             val rolled = fetchRandomEntries(randomBatchSize, current.map { it.id }.toSet())
             if (rolled.isNotEmpty()) {
-                commitNewBatch(rolled)
+                commitNewBatch(config, rolled)
             }
-            val updated = getCurrentBatch()
+            val updated = getCurrentBatch(config)
             SMangaUpdate(
-                manga = createRandomSlotManga(updated, confirmPending = false),
+                manga = createRandomSlotManga(config, manga.url, updated, confirmPending = false),
                 chapters = toChapters(updated),
             )
         }
@@ -307,19 +329,24 @@ abstract class IMHentaiRandom : GalleryAdults() {
         )
     }
 
-    private fun createRandomSlotManga(rolled: List<RolledEntry>, confirmPending: Boolean): SManga {
+    private fun createRandomSlotManga(
+        config: SlotConfig,
+        targetUrl: String,
+        rolled: List<RolledEntry>,
+        confirmPending: Boolean,
+    ): SManga {
         val latest = rolled.firstOrNull()
         return SManga(
-            url = RANDOM_SLOT_URL,
-            title = if (latest != null) "[Random] ${latest.title}" else "Random Slot",
+            url = targetUrl,
+            title = if (latest != null) "${config.titlePrefix} ${latest.title}" else config.emptyTitle,
             altTitles = latest?.altTitle?.takeIf { it.isNotBlank() }?.let(::listOf).orEmpty(),
             thumbnailUrl = latest?.coverUrl,
             author = latest?.author?.ifBlank { null },
             status = if (confirmPending) SManga.Status.ON_HIATUS else SManga.Status.ONGOING,
             language = latest?.mangaLangTag?.ifBlank { null },
-            description = buildSlotDescription(rolled, confirmPending),
-            genres = emptyList(),
-            extraInfo = latest?.extraPairs?.map { SManga.ExtraInfo(it.first, it.second) }.orEmpty(),
+            description = buildSlotDescription(config, rolled, confirmPending),
+            genres = latest?.tags.orEmpty(),
+            extraInfo = emptyList(),
             externalLinks = buildList {
                 add(SManga.ExternalLink("Open Random on Web", randomEntryUrl))
                 if (latest != null) {
@@ -330,7 +357,11 @@ abstract class IMHentaiRandom : GalleryAdults() {
         )
     }
 
-    private fun buildSlotDescription(rolled: List<RolledEntry>, confirmPending: Boolean): String {
+    private fun buildSlotDescription(
+        config: SlotConfig,
+        rolled: List<RolledEntry>,
+        confirmPending: Boolean,
+    ): String {
         val text = localizedText()
         return buildString {
             if (confirmPending) {
@@ -339,7 +370,7 @@ abstract class IMHentaiRandom : GalleryAdults() {
                 appendLine()
             }
 
-            appendLine(if (doubleReloadGuard) text.guardHint else text.normalHint)
+            appendLine(if (!config.isFast && doubleReloadGuard) text.guardHint else text.normalHint)
             append(text.warning)
 
             val latest = rolled.firstOrNull()
@@ -380,13 +411,13 @@ abstract class IMHentaiRandom : GalleryAdults() {
         )
     }
 
-    private fun getCurrentBatch(): List<RolledEntry> = cachedBatch.ifEmpty {
-        listOfNotNull(loadEntry(KEY_PREFIX_CUR))
-    }
+    private fun getCurrentBatch(config: SlotConfig): List<RolledEntry> = cachedBatches[config.prefPrefix]
+        .orEmpty()
+        .ifEmpty { listOfNotNull(loadEntry(config.prefPrefix)) }
 
-    private fun commitNewBatch(newBatch: List<RolledEntry>) {
-        cachedBatch = newBatch
-        newBatch.firstOrNull()?.let { saveEntry(KEY_PREFIX_CUR, it) }
+    private fun commitNewBatch(config: SlotConfig, newBatch: List<RolledEntry>) {
+        cachedBatches[config.prefPrefix] = newBatch
+        newBatch.firstOrNull()?.let { saveEntry(config.prefPrefix, it) }
     }
 
     private fun saveEntry(prefix: String, entry: RolledEntry) {
@@ -399,6 +430,7 @@ abstract class IMHentaiRandom : GalleryAdults() {
             .putString("${prefix}_lang", entry.mangaLangTag)
             .putString("${prefix}_meta", entry.meta)
             .putString("${prefix}_groups", entry.groups.joinToString(LIST_SEP))
+            .putString("${prefix}_tags", entry.tags.joinToString(LIST_SEP))
             .putString("${prefix}_extras", entry.extraPairs.joinToString(LIST_SEP) { "${it.first}$PAIR_SEP${it.second}" })
             .putString("${prefix}_desc", entry.originalDescription)
             .putLong("${prefix}_time", entry.rolledAt)
@@ -417,6 +449,11 @@ abstract class IMHentaiRandom : GalleryAdults() {
             ?.split(LIST_SEP)
             ?.filter { it.isNotBlank() }
             .orEmpty()
+        val tags = preferences.getString("${prefix}_tags", null)
+            ?.split(LIST_SEP)
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
         val extraPairs = preferences.getString("${prefix}_extras", null)
             ?.split(LIST_SEP)
             ?.mapNotNull { item ->
@@ -424,7 +461,11 @@ abstract class IMHentaiRandom : GalleryAdults() {
                 if (idx <= 0) return@mapNotNull null
                 val label = item.substring(0, idx)
                 val value = item.substring(idx + 1)
-                if (label.isBlank() || value.isBlank()) null else label to value
+                if (label.isBlank() || value.isBlank() || label.equals("Tags", ignoreCase = true)) {
+                    null
+                } else {
+                    label to value
+                }
             }
             .orEmpty()
         val originalDescription = preferences.getString("${prefix}_desc", null).orEmpty()
@@ -438,6 +479,7 @@ abstract class IMHentaiRandom : GalleryAdults() {
             mangaLangTag = mangaLangTag,
             meta = meta,
             groups = groups,
+            tags = tags,
             extraPairs = extraPairs,
             originalDescription = originalDescription,
             rolledAt = rolledAt,
@@ -476,12 +518,22 @@ abstract class IMHentaiRandom : GalleryAdults() {
                     val author = details?.author?.trim().orEmpty()
                     val mangaLangTag = details?.language?.trim().orEmpty()
                     val groups = detailEl?.getInfoList("Groups").orEmpty()
+                    val tags = details?.genres.orEmpty()
+                        .ifEmpty { detailEl?.getInfoList("Tags").orEmpty() }
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct()
                     val langName = detailEl?.getInfoList("Languages")?.firstOrNull()
                     val pagesText = detailEl?.getInfoPages(doc)?.takeIf { it.isNotBlank() }?.let { "${it}p" }
                     val extraPairs = details?.extraInfo.orEmpty()
                         .mapNotNull { info ->
+                            val label = info.label.trim()
                             val value = info.value?.trim().orEmpty()
-                            if (info.label.isBlank() || value.isBlank()) null else info.label.trim() to value
+                            if (label.isBlank() || value.isBlank() || label.equals("Tags", ignoreCase = true)) {
+                                null
+                            } else {
+                                label to value
+                            }
                         }
                     val originalDescription = details?.description?.trim().orEmpty()
 
@@ -500,6 +552,7 @@ abstract class IMHentaiRandom : GalleryAdults() {
                         mangaLangTag = mangaLangTag,
                         meta = metaParts.joinToString(" • "),
                         groups = groups,
+                        tags = tags,
                         extraPairs = extraPairs,
                         originalDescription = originalDescription,
                         rolledAt = now,
@@ -534,24 +587,42 @@ abstract class IMHentaiRandom : GalleryAdults() {
         SwitchPreferenceCompat(screen.context).apply {
             key = PREF_DOUBLE_RELOAD_GUARD
             title = "Confirm reload 2x"
-            summaryOff = "Change immediately on first refresh"
-            summaryOn = "Refresh 2x within 10s to change"
+            summaryOff = "Random slot changes immediately on first refresh"
+            summaryOn = "Random slot requires 2x refresh within 10s (fast slot always 1x)"
             setDefaultValue(true)
         }.also(screen::addPreference)
     }
 
     companion object {
-        private const val RANDOM_SLOT_URL = "/random-slot/"
+        private const val RANDOM_SLOT_LEGACY_URL = "/random-slot/"
+        private const val RANDOM_SLOT_SAFE_URL = "/random-slot-safe/"
+        private const val RANDOM_SLOT_FAST_URL = "/random-slot-fast/"
         private const val RANDOM_MODE_MANGA = 1
-        private const val RANDOM_MODE_SLOT = 2
+        private const val RANDOM_MODE_SLOT_SAFE = 2
+        private const val RANDOM_MODE_SLOT_FAST = 3
         private const val PREF_RANDOM_BATCH_SIZE = "pref_random_batch_size"
         private const val PREF_DOUBLE_RELOAD_GUARD = "pref_double_reload_guard"
         private const val DEFAULT_RANDOM_BATCH_SIZE = "1"
         private val RANDOM_BATCH_OPTIONS = arrayOf("1", "3", "5", "10")
         private const val CONFIRM_WINDOW_MS = 10_000L
         private const val KEY_LAST_REFRESH_ATTEMPT = "key_last_refresh_attempt"
-        private const val KEY_PREFIX_CUR = "cur_entry"
+        private const val KEY_PREFIX_SAFE = "cur_entry"
+        private const val KEY_PREFIX_FAST = "cur_fast_entry"
         private const val LIST_SEP = "\u001F"
         private const val PAIR_SEP = "\u001E"
+        private val SAFE_SLOT = SlotConfig(
+            isFast = false,
+            defaultUrl = RANDOM_SLOT_SAFE_URL,
+            titlePrefix = "[Random]",
+            emptyTitle = "Random Slot",
+            prefPrefix = KEY_PREFIX_SAFE,
+        )
+        private val FAST_SLOT = SlotConfig(
+            isFast = true,
+            defaultUrl = RANDOM_SLOT_FAST_URL,
+            titlePrefix = "[Fast Random]",
+            emptyTitle = "Random Slot (Fast)",
+            prefPrefix = KEY_PREFIX_FAST,
+        )
     }
 }
